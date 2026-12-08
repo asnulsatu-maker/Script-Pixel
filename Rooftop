@@ -1,0 +1,1025 @@
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Players, RS, CoreGui, RunService, UIS, ProximityPromptService =
+	game:GetService("Players"),
+	game:GetService("ReplicatedStorage"),
+	game:GetService("CoreGui"),
+	game:GetService("RunService"),
+	game:GetService("UserInputService"),
+	game:GetService("ProximityPromptService")
+
+local VirtualUser = pcall(function() return game:GetService("VirtualUser") end)
+	and game:GetService("VirtualUser") or nil
+
+local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end)
+	and game:GetService("VirtualInputManager") or nil
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = workspace.CurrentCamera
+
+-- Auto Pasang ON saat awal (bisa di-toggle lewat [K], sedangkan Auto Masuk & Anti-Idle aktif terus)
+local isAutoPlaceEnabled = true
+local isMinimized = false
+
+local BUNKER_PLACE_COOLDOWN = 0.03
+local BUNKER_ENTER_INTERVAL = 0.6 -- Jarak minimal antar percobaan masuk (anti dobel pencet, aman untuk ping tinggi)
+local POST_ENTER_LOCKOUT = 0.6 -- Kunci setelah memicu masuk supaya tidak kepencet lagi dan malah keluar
+local ENTER_SETTLE_GRACE = 0.10
+local INSIDE_HOLD_DURATION = 0.15
+local ENTER_DETECT_RADIUS = 55
+local NEAR_BUNKER_NO_F_RADIUS = 14
+local ANTI_IDLE_INTERVAL = 540
+
+local lastBunkerPlaceTick = 0
+local lastBunkerEnterTick = 0
+local postEnterLockUntil = 0
+local lastInsideOrExitTick = 0
+local lastConfirmedInsideTick = 0
+local bunkerReadySinceTick = nil
+local lastAntiIdleTick = os.clock()
+local activeBunkerObj = nil
+local bunkerStateText = "PASANG"
+local triggerCount = 0
+local lastStatusText = ""
+local lastHpKey = ""
+
+local trackedPrompts = {}
+local trackedClickDetectors = {}
+local actionUiElements = {}
+local textSignals = {}
+local connections = {}
+
+local boundHpTarget = nil
+local hpSizeConn = nil
+local hpVisConn = nil
+
+
+-- Auto Place: dua menu terpisah (loop sendiri-sendiri, jeda acak)
+local seqA = { enabled = false, token = 0, count = 0 } -- Place 1+2
+local seqB = { enabled = false, token = 0, count = 0 } -- Place 3+4
+local placeDelay = { {8, 9}, {8, 9}, {8, 9}, {8, 9} } -- {min, max} detik per Place 1..4 (bisa diubah lewat UI)
+local reqCache = nil
+
+-- Auto Ult (loop terpisah, tiap 100 ms)
+local ultEnabled = false
+local ultToken = 0
+local ultCount = 0
+local ULT_INTERVAL = 0.1 -- detik (100 ms)
+
+local function getGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then
+			return hui
+		end
+	end
+	local okCore = pcall(function() return CoreGui:GetChildren() end)
+	if okCore then
+		return CoreGui
+	end
+	return PlayerGui
+end
+
+local guiParent = getGuiParent()
+for _, p in ipairs({ guiParent, CoreGui, PlayerGui }) do
+	local old = p and p:FindFirstChild("FancyBunkerAutoUI")
+	if old then
+		pcall(function() old:Destroy() end)
+	end
+end
+
+-- ============================================================
+-- WARNA & HELPER UI (arang + emas champagne)
+-- ============================================================
+local C = {
+	bg = Color3.fromRGB(20, 22, 28),
+	header = Color3.fromRGB(26, 29, 37),
+	card = Color3.fromRGB(30, 33, 42),
+	field = Color3.fromRGB(40, 44, 56),
+	line = Color3.fromRGB(52, 56, 70),
+	text = Color3.fromRGB(232, 230, 225),
+	muted = Color3.fromRGB(140, 145, 158),
+	gold = Color3.fromRGB(201, 169, 110),
+	on = Color3.fromRGB(47, 143, 107),
+	green = Color3.fromRGB(95, 200, 150),
+	amber = Color3.fromRGB(214, 150, 80),
+	red = Color3.fromRGB(200, 80, 90),
+	blue = Color3.fromRGB(140, 170, 210),
+}
+
+local function make(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	o.Parent = parent
+	return o
+end
+
+local function round(inst, r)
+	make("UICorner", { CornerRadius = UDim.new(0, r) }, inst)
+end
+
+local function stroke(inst, color, transparency)
+	return make("UIStroke", {
+		Color = color, Thickness = 1, Transparency = transparency or 0.5,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, inst)
+end
+
+local function label(parent, str, pos, size, ts, color, font, align)
+	return make("TextLabel", {
+		Position = pos, Size = size, BackgroundTransparency = 1,
+		Text = str, TextSize = ts, TextColor3 = color,
+		Font = font or Enum.Font.Gotham,
+		TextXAlignment = align or Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, parent)
+end
+
+-- ============================================================
+-- JENDELA UTAMA
+-- ============================================================
+local HEAD_H = 32
+local fullSize = UDim2.new(0, 256, 0, 358)
+local miniSize = UDim2.new(0, 256, 0, HEAD_H)
+
+local ScreenGui = make("ScreenGui", {
+	Name = "FancyBunkerAutoUI",
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	DisplayOrder = 2100,
+}, guiParent)
+
+local MainFrame = make("Frame", {
+	Size = fullSize,
+	Position = UDim2.new(0.5, -128, 0.22, 0),
+	BackgroundColor3 = C.bg,
+	BorderSizePixel = 0,
+	Active = true,
+	ClipsDescendants = true,
+}, ScreenGui)
+round(MainFrame, 12)
+stroke(MainFrame, C.gold, 0.65)
+
+local uiScale = make("UIScale", {}, MainFrame)
+local function updateScale()
+	local vp = Camera and Camera.ViewportSize or Vector2.new(1280, 720)
+	uiScale.Scale = math.clamp(math.min(vp.X / 1280, vp.Y / 720), 0.8, 1.25)
+end
+updateScale()
+if Camera then
+	table.insert(connections, Camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale))
+end
+
+-- Header
+local HeaderBar = make("Frame", {
+	Size = UDim2.new(1, 0, 0, HEAD_H), BackgroundColor3 = C.header, BorderSizePixel = 0,
+}, MainFrame)
+round(HeaderBar, 12)
+make("Frame", { -- tutup sudut bawah header
+	Size = UDim2.new(1, 0, 0, 12), Position = UDim2.new(0, 0, 1, -12),
+	BackgroundColor3 = C.header, BorderSizePixel = 0,
+}, HeaderBar)
+
+local headDot = make("Frame", {
+	Size = UDim2.new(0, 8, 0, 8), Position = UDim2.new(0, 14, 0.5, -4),
+	BackgroundColor3 = C.gold, BorderSizePixel = 0,
+}, HeaderBar)
+round(headDot, 4)
+label(HeaderBar, "Bunker Vault", UDim2.new(0, 28, 0, 0), UDim2.new(0, 110, 1, 0), 13, C.text, Enum.Font.GothamMedium)
+label(HeaderBar, "auto", UDim2.new(0, 104, 0, 0), UDim2.new(0, 40, 1, 0), 10, C.muted)
+
+local function headBtn(str, xr)
+	local b = make("TextButton", {
+		Size = UDim2.new(0, 24, 0, 20), Position = UDim2.new(1, xr, 0.5, -10),
+		BackgroundColor3 = C.field, Text = str, TextColor3 = C.text,
+		Font = Enum.Font.GothamBold, TextSize = 12, AutoButtonColor = false,
+	}, HeaderBar)
+	round(b, 6)
+	return b
+end
+local MiniBtn = headBtn("–", -56)
+local CloseBtn = headBtn("X", -28)
+
+-- Isi
+local BodyFrame = make("Frame", {
+	Size = UDim2.new(1, -16, 1, -38), Position = UDim2.new(0, 8, 0, 38),
+	BackgroundTransparency = 1,
+}, MainFrame)
+
+-- Kartu darah bunker
+local HpCard = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = C.card, BorderSizePixel = 0,
+}, BodyFrame)
+round(HpCard, 8)
+local hpStroke = stroke(HpCard, C.line, 0.4)
+label(HpCard, "DARAH BUNKER", UDim2.new(0, 10, 0, 4), UDim2.new(0.6, -10, 0, 14), 9, C.muted, Enum.Font.GothamBold)
+local HpValLabel = label(HpCard, "--", UDim2.new(0.6, 0, 0, 4), UDim2.new(0.4, -10, 0, 14), 10, C.muted, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+local HpBarBg = make("Frame", {
+	Size = UDim2.new(1, -20, 0, 7), Position = UDim2.new(0, 10, 0, 23),
+	BackgroundColor3 = C.field, BorderSizePixel = 0,
+}, HpCard)
+round(HpBarBg, 4)
+local HpBarFill = make("Frame", {
+	Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = C.muted, BorderSizePixel = 0,
+}, HpBarBg)
+round(HpBarFill, 4)
+
+-- Kartu status
+local StatusCard = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 52), Position = UDim2.new(0, 0, 0, 42),
+	BackgroundColor3 = C.card, BorderSizePixel = 0,
+}, BodyFrame)
+round(StatusCard, 8)
+local statusStroke = stroke(StatusCard, C.blue, 0.6)
+label(StatusCard, "AUTO MASUK  •  ANTI-IDLE AKTIF", UDim2.new(0, 10, 0, 4), UDim2.new(1, -20, 0, 12), 9, C.muted, Enum.Font.GothamBold)
+local StatusLabel = label(StatusCard, "PASANG", UDim2.new(0, 10, 0, 16), UDim2.new(1, -20, 0, 18), 13, C.blue, Enum.Font.GothamMedium)
+local CountLabel = label(StatusCard, "", UDim2.new(0, 10, 0, 35), UDim2.new(1, -20, 0, 13), 9, C.muted)
+
+-- Baris toggle bergaya saklar
+local function makeRow(y, title)
+	local row = make("TextButton", {
+		Size = UDim2.new(1, 0, 0, 32), Position = UDim2.new(0, 0, 0, y),
+		BackgroundColor3 = C.card, Text = "", AutoButtonColor = false,
+	}, BodyFrame)
+	round(row, 8)
+	label(row, title, UDim2.new(0, 10, 0, 3), UDim2.new(1, -56, 0, 16), 12, C.text, Enum.Font.GothamMedium)
+	local sub = label(row, "", UDim2.new(0, 10, 0, 18), UDim2.new(1, -56, 0, 12), 9, C.muted)
+	local pill = make("Frame", {
+		Size = UDim2.new(0, 34, 0, 18), Position = UDim2.new(1, -42, 0.5, -9),
+		BackgroundColor3 = C.field, BorderSizePixel = 0,
+	}, row)
+	round(pill, 9)
+	local knob = make("Frame", {
+		Size = UDim2.new(0, 12, 0, 12), Position = UDim2.new(0, 3, 0.5, -6),
+		BackgroundColor3 = C.muted, BorderSizePixel = 0,
+	}, pill)
+	round(knob, 6)
+	return row, sub, pill, knob
+end
+
+local function setSwitch(pill, knob, on)
+	pill.BackgroundColor3 = on and C.on or C.field
+	knob.BackgroundColor3 = on and C.text or C.muted
+	knob.Position = on and UDim2.new(1, -15, 0.5, -6) or UDim2.new(0, 3, 0.5, -6)
+end
+
+local BunkerRow, BunkerSub, bunkerPill, bunkerKnob = makeRow(98, "Auto Pasang Bunker  [K]")
+local SeqARow, SeqASub, seqAPill, seqAKnob = makeRow(134, "Auto Place 1+2  [L]")
+local SeqBRow, SeqBSub, seqBPill, seqBKnob = makeRow(170, "Auto Place 3+4  [M]")
+local UltRow, UltSub, ultPill, ultKnob = makeRow(206, "Auto Ult  [U]")
+seqA.sub, seqA.pill, seqA.knob = SeqASub, seqAPill, seqAKnob
+seqB.sub, seqB.pill, seqB.knob = SeqBSub, seqBPill, seqBKnob
+
+-- Pengaturan jeda per Place (min – max detik)
+label(BodyFrame, "Jeda tiap Place (detik)", UDim2.new(0, 2, 0, 244), UDim2.new(1, 0, 0, 14), 10, C.muted, Enum.Font.GothamBold)
+
+local delayBoxes = {}
+local function commitDelay(id)
+	local mn, mx = delayBoxes[id][1], delayBoxes[id][2]
+	local d = placeDelay[id]
+	local a, b = tonumber(mn.Text), tonumber(mx.Text)
+	if a then d[1] = math.clamp(a, 0.5, 600) end
+	if b then d[2] = math.clamp(b, 0.5, 600) end
+	if d[2] < d[1] then d[2] = d[1] end
+	mn.Text = string.format("%.1f", d[1])
+	mx.Text = string.format("%.1f", d[2])
+end
+
+for id = 1, 4 do
+	local x0 = ((id - 1) % 2) * 120
+	local y0 = 262 + math.floor((id - 1) / 2) * 28
+	local d = placeDelay[id]
+	label(BodyFrame, "P" .. id, UDim2.new(0, x0 + 2, 0, y0), UDim2.new(0, 18, 0, 22), 11, C.text, Enum.Font.GothamMedium)
+	local function box(dx, v)
+		local tb = make("TextBox", {
+			Size = UDim2.new(0, 40, 0, 22), Position = UDim2.new(0, x0 + dx, 0, y0),
+			BackgroundColor3 = C.field, Text = string.format("%.1f", v), TextColor3 = C.text,
+			Font = Enum.Font.GothamMedium, TextSize = 12, ClearTextOnFocus = false,
+		}, BodyFrame)
+		round(tb, 6)
+		return tb
+	end
+	local mn = box(22, d[1])
+	label(BodyFrame, "–", UDim2.new(0, x0 + 62, 0, y0), UDim2.new(0, 14, 0, 22), 12, C.muted, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+	local mx = box(76, d[2])
+	delayBoxes[id] = { mn, mx }
+	mn.FocusLost:Connect(function() commitDelay(id) end)
+	mx.FocusLost:Connect(function() commitDelay(id) end)
+end
+
+-- Geser jendela lewat header (koneksi hanya aktif saat digeser)
+HeaderBar.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+		local startPos, startFrame = i.Position, MainFrame.Position
+		local conn
+		conn = UIS.InputChanged:Connect(function(m)
+			if m.UserInputType == Enum.UserInputType.MouseMovement or m.UserInputType == Enum.UserInputType.Touch then
+				local d = m.Position - startPos
+				MainFrame.Position = UDim2.new(
+					startFrame.X.Scale, startFrame.X.Offset + d.X,
+					startFrame.Y.Scale, startFrame.Y.Offset + d.Y
+				)
+			end
+		end)
+		i.Changed:Connect(function()
+			if i.UserInputState == Enum.UserInputState.End then conn:Disconnect() end
+		end)
+	end
+end)
+
+-- ============================================================
+-- SINKRONISASI UI & TOGGLE
+-- ============================================================
+local function syncUi()
+	BodyFrame.Visible = not isMinimized
+	MainFrame.Size = isMinimized and miniSize or fullSize
+	MiniBtn.Text = isMinimized and "+" or "–"
+
+	setSwitch(bunkerPill, bunkerKnob, isAutoPlaceEnabled)
+	BunkerSub.Text = isAutoPlaceEnabled and "Pasang otomatis aktif" or "Hanya auto masuk (hemat)"
+
+	for _, st in ipairs({ seqA, seqB }) do
+		setSwitch(st.pill, st.knob, st.enabled)
+		if not st.enabled then st.sub.Text = "Berhenti" end
+	end
+
+	setSwitch(ultPill, ultKnob, ultEnabled)
+	if not ultEnabled then UltSub.Text = "Berhenti" end
+end
+
+local function toggleAutoPlace()
+	isAutoPlaceEnabled = not isAutoPlaceEnabled
+	syncUi()
+end
+
+local statusColors = {
+	["EXIT BUNKER (AMAN)"] = C.green,
+	["ENTER BUNKER"] = C.gold,
+	["ENTER ONLY (HEMAT)"] = C.blue,
+}
+
+local function updateStatusLabel()
+	local key = bunkerStateText .. "|" .. triggerCount .. "|" .. seqA.count .. "|" .. seqB.count .. "|" .. ultCount
+	if key == lastStatusText then return end
+	lastStatusText = key
+
+	local col = statusColors[bunkerStateText] or C.blue
+	StatusLabel.Text = bunkerStateText
+	StatusLabel.TextColor3 = col
+	statusStroke.Color = col
+	CountLabel.Text = string.format("Bunker %d  •  1+2 %d  •  3+4 %d  •  Ult %d", triggerCount, seqA.count, seqB.count, ultCount)
+end
+
+-- ============================================================
+-- AUTO PLACE 1+2 dan 3+4 (tiap menu: berurutan -> jeda acak -> ulang)
+-- ============================================================
+local function getRequest()
+	if reqCache and reqCache.Parent then return reqCache end
+	local remotes = RS:FindFirstChild("Remotes")
+	reqCache = (remotes and remotes:FindFirstChild("Request")) or RS:FindFirstChild("Request", true)
+	return reqCache
+end
+
+local function fireSeq(x, y)
+	local ev = getRequest()
+	if ev and ev:IsA("RemoteEvent") then
+		ev:FireServer("Place", { y = y, x = x, index = 3 })
+		return true
+	end
+	return false
+end
+
+local function seqScript1() return fireSeq(-501.48148626666659, 349.62963273333332) end
+local function seqScript2() return fireSeq(-620.0000035999999, 500.74074233333329) end
+local function seqScript3() return fireSeq(-528.88889339999992, 13.333339799999976) end
+local function seqScript4() return fireSeq(-255.55556279999993, 244.44444859999996) end
+
+local fnsA = { seqScript1, seqScript2 } -- Place 1+2
+local fnsB = { seqScript3, seqScript4 } -- Place 3+4
+seqA.ids, seqA.cd = { 1, 2 }, {}
+seqB.ids, seqB.cd = { 3, 4 }, {}
+
+-- Saat sedang masuk bunker, Place dan Ult dijeda sebentar supaya jalur remote
+-- tidak penuh dan perintah masuk tidak antre (karakter jadi delay).
+-- Ada batas maksimal supaya tidak pernah macet kalau status "ENTER BUNKER" menempel.
+local ENTER_PAUSE_MAX = 1.5 -- detik
+local enterPauseSince = nil
+
+local function shouldPauseForEnter()
+	if bunkerStateText ~= "ENTER BUNKER" then
+		enterPauseSince = nil
+		return false
+	end
+	local now = os.clock()
+	if not enterPauseSince then enterPauseSince = now end
+	return (now - enterPauseSince) < ENTER_PAUSE_MAX
+end
+
+local function refreshSeqSub(st)
+	local parts = {}
+	for slot = 1, 2 do
+		local c = st.cd[slot]
+		parts[slot] = string.format("P%d %s", st.ids[slot], c and (math.ceil(c) .. "s") or "-")
+	end
+	local txt = parts[1] .. "  •  " .. parts[2]
+	if st.sub.Text ~= txt then st.sub.Text = txt end
+end
+
+-- Tiap Place punya loop sendiri dengan jeda sendiri (placeDelay[id]).
+local function runPlace(st, slot, fn)
+	local my = st.token
+	local d = placeDelay[st.ids[slot]]
+	while st.enabled and st.token == my and ScreenGui.Parent do
+		while shouldPauseForEnter() and st.enabled and st.token == my and ScreenGui.Parent do
+			if st.sub.Text ~= "Jeda: masuk bunker" then st.sub.Text = "Jeda: masuk bunker" end
+			task.wait()
+		end
+
+		local ok, res = pcall(fn)
+		if ok and res then
+			st.count += 1
+			updateStatusLabel()
+
+			local t = d[1] + math.random() * (d[2] - d[1])
+			while t > 0 and st.enabled and st.token == my and ScreenGui.Parent do
+				st.cd[slot] = t
+				refreshSeqSub(st)
+				task.wait(0.2)
+				t -= 0.2
+			end
+		else
+			st.sub.Text = "Remote tidak ditemukan"
+			task.wait(1)
+		end
+	end
+end
+
+local function toggleSeq(st, fns)
+	st.enabled = not st.enabled
+	st.token += 1
+	st.cd = {}
+	syncUi()
+	if st.enabled then
+		st.sub.Text = "Memulai..."
+		for slot, fn in ipairs(fns) do
+			task.spawn(runPlace, st, slot, fn)
+		end
+	end
+end
+
+-- ============================================================
+-- AUTO ULT (langsung jalan saat ON, lalu ulang tiap 100 ms)
+-- ============================================================
+local function fireUlt()
+	local ev = getRequest()
+	if ev and ev:IsA("RemoteEvent") then
+		ev:FireServer("Ult", { y = 357.77778079999996, x = 102.66666480000001 })
+		return true
+	end
+	return false
+end
+
+local function runUlt(my)
+	while ultEnabled and ultToken == my and ScreenGui.Parent do
+		while shouldPauseForEnter() and ultEnabled and ultToken == my and ScreenGui.Parent do
+			if UltSub.Text ~= "Jeda: masuk bunker" then UltSub.Text = "Jeda: masuk bunker" end
+			task.wait()
+		end
+		local ok, res = pcall(fireUlt)
+		if ok and res then
+			ultCount += 1
+			updateStatusLabel()
+
+			if ULT_INTERVAL < 1 then
+				-- interval cepat: tidak perlu hitung mundur
+				local msg = string.format("Tiap %d ms", math.floor(ULT_INTERVAL * 1000 + 0.5))
+				if UltSub.Text ~= msg then UltSub.Text = msg end
+				task.wait(ULT_INTERVAL)
+			else
+				local t = ULT_INTERVAL
+				while t > 0 and ultEnabled and ultToken == my and ScreenGui.Parent do
+					UltSub.Text = string.format("Berikutnya: %d dtk", math.ceil(t))
+					task.wait(1)
+					t -= 1
+				end
+			end
+		else
+			UltSub.Text = "Remote tidak ditemukan"
+			task.wait(1)
+		end
+	end
+end
+
+local function toggleUlt()
+	ultEnabled = not ultEnabled
+	ultToken += 1
+	syncUi()
+	if ultEnabled then
+		UltSub.Text = "Memulai..."
+		task.spawn(runUlt, ultToken)
+	end
+end
+
+-- === ANTI-IDLE RINGAN & AMAN UNTUK SEAT BUNKER ===
+local function pulseAntiIdle()
+	lastAntiIdleTick = os.clock()
+	if VirtualUser then
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+		return
+	end
+	if VirtualInputManager then
+		pcall(function()
+			local vp = Camera and Camera.ViewportSize or Vector2.new(1280, 720)
+			VirtualInputManager:SendMouseMoveEvent(vp.X * 0.5, vp.Y * 0.5, game)
+		end)
+	end
+end
+
+-- === MONITOR DARAH BUNKER (INSTAN VIA SIGNAL) ===
+local function getActiveBunkerRoot2D()
+	local gameView = PlayerGui:FindFirstChild("GameView")
+	local world = gameView and gameView:FindFirstChild("World")
+	local structures = world and world:FindFirstChild("Structures")
+	if not structures then return nil end
+
+	for _, d in ipairs(structures:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Visible and string.match(tostring(d.Text or ""), "^%s*%d+%s*/%s*4%s*$") then
+			return d.Parent and d.Parent.Parent or d.Parent
+		end
+	end
+	return nil
+end
+
+local function findBunkerFillFrame()
+	local bunkerRoot = getActiveBunkerRoot2D()
+	if not bunkerRoot then return nil end
+
+	for _, d in ipairs(bunkerRoot:GetDescendants()) do
+		if d:IsA("Frame") and math.abs(d.Size.X.Offset - 64) <= 2 then
+			for _, child in ipairs(d:GetChildren()) do
+				if child:IsA("Frame") then
+					return child
+				end
+			end
+		end
+	end
+
+	for _, d in ipairs(bunkerRoot:GetDescendants()) do
+		if d:IsA("Frame") and d.Size.Y.Scale >= 0.99 and d.Size.X.Scale >= 0 and d.Size.X.Scale <= 1 then
+			if d.Parent and d.Parent:IsA("Frame") and d.Parent.Size.X.Offset >= 40 then
+				return d
+			end
+		end
+	end
+
+	return nil
+end
+
+local function renderBunkerHp(fillFrame)
+	if not fillFrame or not fillFrame.Parent then
+		local key = "NONE"
+		if key == lastHpKey then return end
+		lastHpKey = key
+		HpValLabel.Text = "--"
+		HpValLabel.TextColor3 = C.muted
+		HpBarFill.Size = UDim2.new(0, 0, 1, 0)
+		HpBarFill.BackgroundColor3 = C.muted
+		hpStroke.Color = C.line
+		return
+	end
+
+	local ratio = math.clamp(fillFrame.Size.X.Scale, 0, 1)
+	local pct = math.floor(ratio * 100 + 0.5)
+	local vis = fillFrame.Visible and 1 or 0
+	local key = string.format("%d_%d", pct, vis)
+	if key == lastHpKey then return end
+	lastHpKey = key
+
+	HpValLabel.Text = string.format("%d%%", pct)
+	HpBarFill.Size = UDim2.new(ratio, 0, 1, 0)
+
+	local col = (ratio <= 0.25 and C.red) or (ratio <= 0.50 and C.amber) or C.green
+	HpValLabel.TextColor3 = col
+	HpBarFill.BackgroundColor3 = col
+	hpStroke.Color = (ratio > 0.50) and C.line or col
+end
+
+local function unbindHpTarget()
+	if hpSizeConn then
+		pcall(function() hpSizeConn:Disconnect() end)
+		hpSizeConn = nil
+	end
+	if hpVisConn then
+		pcall(function() hpVisConn:Disconnect() end)
+		hpVisConn = nil
+	end
+	boundHpTarget = nil
+end
+
+local function syncHpBinding()
+	local target = findBunkerFillFrame()
+	if boundHpTarget == target and target ~= nil then
+		renderBunkerHp(target)
+		return
+	end
+	unbindHpTarget()
+	boundHpTarget = target
+	renderBunkerHp(target)
+
+	if target then
+		hpSizeConn = target:GetPropertyChangedSignal("Size"):Connect(function()
+			renderBunkerHp(target)
+		end)
+		hpVisConn = target:GetPropertyChangedSignal("Visible"):Connect(function()
+			renderBunkerHp(target)
+		end)
+	end
+end
+
+-- === ANTI DOUBLE-TAP SAAT MASUK BUNKER ===
+local function isGuiVisible(inst)
+	local cur = inst
+	while cur and cur ~= PlayerGui do
+		if cur:IsA("LayerCollector") and not cur.Enabled then return false end
+		if cur:IsA("GuiObject") and not cur.Visible then return false end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local function isExitText(txt)
+	local low = string.lower(tostring(txt or ""))
+	return string.find(low, "exit", 1, true) ~= nil or string.find(low, "keluar", 1, true) ~= nil
+end
+
+local function isEnterCandidateText(txt)
+	local low = string.lower(tostring(txt or ""))
+	if low == "" or isExitText(low) then
+		return false
+	end
+	if string.match(low, "^%s*%d+%s*/%s*%d+%s*$") then
+		return false
+	end
+	return string.find(low, "enter bunker", 1, true) ~= nil
+		or string.find(low, "masuk bunker", 1, true) ~= nil
+		or string.find(low, "enter", 1, true) ~= nil
+		or string.find(low, "masuk", 1, true) ~= nil
+end
+
+local function getObjectPos(inst)
+	if not inst or not inst.Parent then return nil end
+	if inst:IsA("BasePart") then return inst.Position end
+	if inst:IsA("Model") then
+		if inst.PrimaryPart then return inst.PrimaryPart.Position end
+		local ok, pivot = pcall(function() return inst:GetPivot() end)
+		if ok and typeof(pivot) == "CFrame" then return pivot.Position end
+		local part = inst:FindFirstChildWhichIsA("BasePart", true)
+		if part then return part.Position end
+	end
+	return nil
+end
+
+local function firePlaceBunker()
+	local req = getRequest()
+	if req and req:IsA("RemoteEvent") then
+		pcall(function() req:FireServer("Place", 1) end)
+		return true
+	end
+	return false
+end
+
+local function pressEnterBunker(targetBtn, prompt, clickDet, myPos, bunkerPos)
+	local triggeredDirect = false
+
+	-- 1) ProximityPrompt
+	if prompt and prompt.Enabled then
+		if typeof(fireproximityprompt) == "function" then
+			pcall(function()
+				fireproximityprompt(prompt)
+				triggeredDirect = true
+			end)
+		end
+		if not triggeredDirect then
+			-- cadangan tanpa fungsi executor (sering tidak ada di mobile)
+			pcall(function()
+				prompt:InputHoldBegin()
+				triggeredDirect = true
+				task.delay(math.max(prompt.HoldDuration, 0) + 0.05, function()
+					pcall(function() prompt:InputHoldEnd() end)
+				end)
+			end)
+		end
+	end
+
+	-- 2) ClickDetector
+	if not triggeredDirect and clickDet and typeof(fireclickdetector) == "function" then
+		pcall(function()
+			fireclickdetector(clickDet)
+			triggeredDirect = true
+		end)
+	end
+
+	-- 3) Tombol UI
+	local btnObj = targetBtn and (targetBtn:IsA("GuiButton") and targetBtn or targetBtn:FindFirstAncestorWhichIsA("GuiButton"))
+	if not triggeredDirect and btnObj then
+		if typeof(firesignal) == "function" then
+			pcall(function()
+				firesignal(btnObj.MouseButton1Click)
+				firesignal(btnObj.Activated)
+				triggeredDirect = true
+			end)
+		end
+		if not triggeredDirect and typeof(getconnections) == "function" then
+			-- cadangan: panggil langsung koneksi tombol (umum tersedia di executor mobile)
+			pcall(function()
+				local fired = false
+				for _, sig in ipairs({ btnObj.MouseButton1Click, btnObj.Activated }) do
+					for _, c in ipairs(getconnections(sig)) do
+						pcall(function() c:Fire() end)
+						fired = true
+					end
+				end
+				if fired then triggeredDirect = true end
+			end)
+		end
+		if not triggeredDirect and VirtualInputManager then
+			local pos = btnObj.AbsolutePosition + (btnObj.AbsoluteSize * 0.5)
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+				VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+				triggeredDirect = true
+			end)
+		end
+	end
+
+	-- 4) Tombol F (hanya berguna di PC)
+	local alreadyNearBunker = (myPos ~= nil and bunkerPos ~= nil and (myPos - bunkerPos).Magnitude <= NEAR_BUNKER_NO_F_RADIUS)
+	if not triggeredDirect and not alreadyNearBunker and VirtualInputManager then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+		end)
+	end
+end
+
+local function trackUiElement(desc)
+	if desc == ScreenGui or desc:IsDescendantOf(ScreenGui) then return end
+	if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+		local low = string.lower(tostring(desc.Text or ""))
+		if isExitText(low) or isEnterCandidateText(low) then
+			actionUiElements[desc] = true
+		end
+		if not textSignals[desc] then
+			textSignals[desc] = desc:GetPropertyChangedSignal("Text"):Connect(function()
+				if not desc.Parent then return end
+				local l = string.lower(tostring(desc.Text or ""))
+				if isExitText(l) or isEnterCandidateText(l) then
+					actionUiElements[desc] = true
+				end
+			end)
+		end
+	end
+end
+
+local function trackWorkspaceElement(obj)
+	if obj:IsA("ProximityPrompt") then
+		trackedPrompts[obj] = true
+	elseif obj:IsA("ClickDetector") then
+		trackedClickDetectors[obj] = true
+	elseif (obj:IsA("Model") or obj:IsA("BasePart")) and string.find(string.lower(obj.Name), "bunker", 1, true) then
+		if not activeBunkerObj or not activeBunkerObj.Parent then
+			activeBunkerObj = obj
+		end
+	end
+end
+
+local function findBunkerUi()
+	local enterBtn, exitFound = nil, false
+	for el in pairs(actionUiElements) do
+		if not el.Parent then
+			actionUiElements[el] = nil
+		elseif isGuiVisible(el) and (el:IsA("TextLabel") or el:IsA("TextButton")) then
+			local low = string.lower(tostring(el.Text or ""))
+			if isExitText(low) then
+				exitFound = true
+			elseif isEnterCandidateText(low) then
+				enterBtn = el:IsA("GuiButton") and el or el:FindFirstAncestorWhichIsA("GuiButton") or el
+			end
+		end
+	end
+	return enterBtn, exitFound
+end
+
+local function getNearestInteractable(myPos)
+	if not myPos then return nil, nil, nil end
+	local bestPrompt, bestClick, bestPos, bestDist = nil, nil, nil, ENTER_DETECT_RADIUS
+
+	for prompt in pairs(trackedPrompts) do
+		if not prompt.Parent or not prompt:IsDescendantOf(workspace) then
+			trackedPrompts[prompt] = nil
+		elseif prompt.Enabled then
+			local actLow = string.lower(tostring(prompt.ActionText or "") .. " " .. tostring(prompt.ObjectText or ""))
+			if not isExitText(actLow) then
+				local pPart = prompt.Parent
+				local pos = (pPart:IsA("BasePart") and pPart.Position)
+					or (pPart:IsA("Attachment") and pPart.WorldPosition)
+					or nil
+				if pos then
+					local d = (pos - myPos).Magnitude
+					if d <= bestDist then
+						bestDist, bestPrompt, bestClick, bestPos = d, prompt, nil, pos
+					end
+				end
+			end
+		end
+	end
+
+	for cd in pairs(trackedClickDetectors) do
+		if not cd.Parent or not cd:IsDescendantOf(workspace) then
+			trackedClickDetectors[cd] = nil
+		else
+			local pPart = cd.Parent
+			local pos = pPart and pPart:IsA("BasePart") and pPart.Position or nil
+			if pos then
+				local d = (pos - myPos).Magnitude
+				if d <= bestDist then
+					bestDist, bestPrompt, bestClick, bestPos = d, nil, cd, pos
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestClick, bestPos
+end
+
+local function stepBunker(now)
+	if (now - lastAntiIdleTick) >= ANTI_IDLE_INTERVAL then
+		pulseAntiIdle()
+	end
+
+	if activeBunkerObj and not activeBunkerObj.Parent then
+		activeBunkerObj = nil
+	end
+
+	local enterBtn, exitFound = findBunkerUi()
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local isSeated = hum and hum.Sit or false
+
+	if exitFound or isSeated then
+		postEnterLockUntil = 0
+		bunkerReadySinceTick = nil
+		lastInsideOrExitTick = now
+		lastConfirmedInsideTick = now
+		bunkerStateText = "EXIT BUNKER (AMAN)"
+		return
+	end
+
+	local myPos = hrp and hrp.Position
+	local prompt, clickDet, interactPos = getNearestInteractable(myPos)
+	local objPos = getObjectPos(activeBunkerObj)
+	local bunkerPos = interactPos or objPos
+	local hasEnterInfo = (enterBtn ~= nil) or (prompt ~= nil) or (clickDet ~= nil)
+	local bunkerStillExists = (objPos ~= nil) or (boundHpTarget ~= nil and boundHpTarget.Parent ~= nil)
+
+	if not bunkerStillExists and not hasEnterInfo then
+		lastConfirmedInsideTick = 0
+		lastInsideOrExitTick = 0
+		bunkerReadySinceTick = nil
+	end
+
+	if bunkerStillExists and (now - lastConfirmedInsideTick) < INSIDE_HOLD_DURATION then
+		bunkerStateText = "EXIT BUNKER (AMAN)"
+		return
+	end
+
+	if hasEnterInfo then
+		bunkerStateText = "ENTER BUNKER"
+		if now >= postEnterLockUntil and (now - lastBunkerEnterTick) >= BUNKER_ENTER_INTERVAL then
+			lastBunkerEnterTick = now
+			postEnterLockUntil = now + POST_ENTER_LOCKOUT
+			lastInsideOrExitTick = now
+			pressEnterBunker(enterBtn, prompt, clickDet, myPos, bunkerPos)
+		end
+		return
+	end
+
+	bunkerReadySinceTick = nil
+
+	if (now - lastInsideOrExitTick) < ENTER_SETTLE_GRACE then
+		bunkerStateText = "ENTER BUNKER"
+		return
+	end
+
+	if not isAutoPlaceEnabled then
+		bunkerStateText = "ENTER ONLY (HEMAT)"
+		return
+	end
+
+	bunkerStateText = "PASANG"
+	if (now - lastBunkerPlaceTick) >= BUNKER_PLACE_COOLDOWN then
+		lastBunkerPlaceTick = now
+		if firePlaceBunker() then
+			triggerCount += 1
+		end
+	end
+end
+
+syncUi()
+updateStatusLabel()
+
+task.spawn(function()
+	-- dicicil supaya tidak membuat game tersendat di HP
+	local n = 0
+	for _, d in ipairs(PlayerGui:GetDescendants()) do
+		trackUiElement(d)
+		n += 1
+		if n % 300 == 0 then task.wait() end
+	end
+	for _, w in ipairs(workspace:GetDescendants()) do
+		trackWorkspaceElement(w)
+		n += 1
+		if n % 600 == 0 then task.wait() end
+	end
+	syncHpBinding()
+end)
+
+MiniBtn.MouseButton1Click:Connect(function()
+	isMinimized = not isMinimized
+	syncUi()
+end)
+
+BunkerRow.MouseButton1Click:Connect(toggleAutoPlace)
+SeqARow.MouseButton1Click:Connect(function() toggleSeq(seqA, fnsA) end)
+SeqBRow.MouseButton1Click:Connect(function() toggleSeq(seqB, fnsB) end)
+UltRow.MouseButton1Click:Connect(toggleUlt)
+
+table.insert(connections, UIS.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.KeyCode == Enum.KeyCode.K then
+		toggleAutoPlace()
+	elseif input.KeyCode == Enum.KeyCode.L then
+		toggleSeq(seqA, fnsA)
+	elseif input.KeyCode == Enum.KeyCode.M then
+		toggleSeq(seqB, fnsB)
+	elseif input.KeyCode == Enum.KeyCode.U then
+		toggleUlt()
+	end
+end))
+
+table.insert(connections, LocalPlayer.Idled:Connect(pulseAntiIdle))
+
+if ProximityPromptService then
+	table.insert(connections, ProximityPromptService.PromptShown:Connect(function(prompt)
+		if prompt and prompt.Enabled then
+			trackedPrompts[prompt] = true
+		end
+	end))
+end
+
+CloseBtn.MouseButton1Click:Connect(function()
+	seqA.enabled = false
+	seqA.token += 1
+	seqB.enabled = false
+	seqB.token += 1
+	ultEnabled = false
+	ultToken += 1
+	unbindHpTarget()
+	for _, c in ipairs(connections) do
+		if typeof(c) == "RBXScriptConnection" then pcall(function() c:Disconnect() end) end
+	end
+	for _, s in pairs(textSignals) do
+		if typeof(s) == "RBXScriptConnection" then pcall(function() s:Disconnect() end) end
+	end
+	ScreenGui:Destroy()
+end)
+
+table.insert(connections, PlayerGui.DescendantAdded:Connect(trackUiElement))
+table.insert(connections, workspace.DescendantAdded:Connect(trackWorkspaceElement))
+table.insert(connections, workspace.DescendantRemoving:Connect(function(obj)
+	trackedPrompts[obj] = nil
+	trackedClickDetectors[obj] = nil
+	if obj == activeBunkerObj then
+		activeBunkerObj = nil
+		bunkerReadySinceTick = nil
+		lastConfirmedInsideTick = 0
+		lastInsideOrExitTick = 0
+	end
+end))
+table.insert(connections, RunService.Heartbeat:Connect(function()
+	if not ScreenGui.Parent then return end
+	stepBunker(os.clock())
+	updateStatusLabel()
+end))
+
+task.spawn(function()
+	while ScreenGui.Parent do
+		syncHpBinding()
+		task.wait(0.2)
+	end
+end)
